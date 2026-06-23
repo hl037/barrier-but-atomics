@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Barrier Repro</title>
+</head>
+<body>
+  <h1>Barrier Repro — cmdTestBarrierPing</h1>
+  <label>Workers (W): <input id="wcount" type="number" value="4" min="2" max="32"></label>
+  <button id="run">Run</button>
+  <pre id="out"></pre>
+
+  <script type="module">
+    // Must match assembly/index.ts layout
+    const SREG_W       = 0;
+    const SREG_CNT     = 4;
+    const SREG_EPOCH   = 8;
+    const SREG_CMD     = 12;
+    const READY_BASE   = 256;
+    const CMD_TEST_BARRIER_PING = 0;
+
+    const out = document.getElementById('out');
+    function log(msg) { out.textContent += msg + '\n'; }
+
+    document.getElementById('run').onclick = async () => {
+      out.textContent = '';
+      document.getElementById('run').disabled = true;
+
+      const W = parseInt(document.getElementById('wcount').value);
+      log(`Workers: ${W}`);
+
+      const memory = new WebAssembly.Memory({ initial: 1, maximum: 16, shared: true });
+      const view = new DataView(memory.buffer);
+      view.setInt32(SREG_W,     W,                    true);
+      view.setInt32(SREG_CNT,   0,                    true);
+      view.setInt32(SREG_EPOCH, 0,                    true);
+      view.setInt32(SREG_CMD,   CMD_TEST_BARRIER_PING, true);
+
+      // Spawn + init all workers
+      const workers = Array.from({ length: W }, (_, i) =>
+        new Worker('./worker.js', { type: 'module' })
+      );
+
+      const workerError = (msg) => {
+        log(`ERROR: ${msg}`);
+        workers.forEach(w => w.terminate());
+        document.getElementById('run').disabled = false;
+      };
+
+      workers.forEach(w => w.addEventListener('message', e => {
+        if (e.data?.type === 'error') workerError(e.data.message);
+      }));
+
+      await Promise.all(workers.map((w, i) => new Promise((resolve, reject) => {
+        w.addEventListener('message', function h(e) {
+          if (e.data?.type === 'ready' && e.data.id === i) {
+            w.removeEventListener('message', h);
+            resolve();
+          }
+        });
+        w.postMessage({ type: 'init', id: i, memory });
+      })));
+
+      log('All workers initialized.');
+
+      // Start workers 1..W-1 (they block in workerLoop)
+      for (let i = 1; i < W; i++) workers[i].postMessage({ type: 'start' });
+
+      // Run the command via worker 0
+      const t0 = performance.now();
+      await new Promise((resolve, reject) => {
+        workers[0].addEventListener('message', function h(e) {
+          if (e.data?.type === 'cmd_done') {
+            workers[0].removeEventListener('message', h);
+            resolve();
+          } else if (e.data?.type === 'error') {
+            workers[0].removeEventListener('message', h);
+            reject(new Error(e.data.message));
+          }
+        });
+        workers[0].postMessage({ type: 'cmd' });
+      }).catch(err => { workerError(String(err)); return null; });
+
+      const elapsed = Math.round(performance.now() - t0);
+      log(`Done in ${elapsed} ms`);
+
+      // Read results
+      const results = new Int32Array(memory.buffer, READY_BASE, W);
+      let allOk = true;
+      for (let i = 0; i < W; i++) {
+        const v = results[i];
+        const ok = v === 9999;
+        if (!ok) allOk = false;
+        log(`Worker ${i}: ${ok ? 'OK' : 'FAIL'} (${v})`);
+      }
+      log(allOk ? '=> ALL OK' : '=> FAILED');
+
+      // Stop workers 1..W-1 (send cmd=-1, then trigger barrier via W0)
+      view.setInt32(SREG_CMD, -1, true);
+      await new Promise(resolve => {
+        let stopped = 0;
+        workers.slice(1).forEach(w => w.addEventListener('message', function h(e) {
+          if (e.data?.type === 'stopped') {
+            w.removeEventListener('message', h);
+            if (++stopped === W - 1) resolve();
+          }
+        }));
+        workers[0].postMessage({ type: 'cmd' });
+      });
+
+      workers.forEach(w => w.terminate());
+      log('Workers stopped.');
+      document.getElementById('run').disabled = false;
+    };
+  </script>
+</body>
+</html>

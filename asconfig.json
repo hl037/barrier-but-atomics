@@ -1,0 +1,16 @@
+{
+  "targets": {
+    "release": {
+      "outFile": "dist/barrier.wasm",
+      "optimizeLevel": 3,
+      "shrinkLevel": 0,
+      "importMemory": true,
+      "sharedMemory": true,
+      "initialMemory": 1,
+      "maximumMemory": 16,
+      "noExportMemory": true,
+      "enable": ["threads"],
+      "use": ["abort="]
+    }
+  }
+}
